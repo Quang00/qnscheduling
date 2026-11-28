@@ -6,12 +6,15 @@ import pytest
 
 from scheduling.fidelity import fidelity_bounds_and_paths
 from scheduling.routing import (
+    dynamic_routing,
     fidelity_shortest,
     find_feasible_path,
     highest_fidelity,
     least_capacity,
+    rerouting,
     shortest_paths,
     smallest_bottleneck,
+    static_routing,
 )
 
 
@@ -355,3 +358,35 @@ def test_find_feasible_path_highest(linear_abc):
     )
     assert result["app"]
     assert e2e_fids["app"] >= 0.6
+
+
+def test_rerouting_and_dynamic_routing_avoid_busy_link():
+    short = (("A", "B", "C"), [("A", "B"), ("B", "C")])
+    detour = (("A", "D", "C"), [("A", "D"), ("C", "D")])
+    candidates = [(0.9, *short, 1.0), (0.8, *detour, 2.0)]
+    resources = {("A", "B"): 5.0, ("B", "C"): 0.0, ("A", "D"): 0.0,
+                 ("C", "D"): 0.0}
+
+    rerouted = rerouting({"app": candidates}, 10.0, 0.0, "app", resources)
+    assert rerouted == (*detour, 0.0, 2.0, 0.8)
+
+    routed, next_avail, _ = dynamic_routing(
+        candidates, 0.7, 10.0, 0.0, resources, mode="wc"
+    )
+    assert routed == (*detour, 0.0, 2.0, 0.8)
+    assert next_avail == pytest.approx(5.0)
+
+
+def test_static_routing():
+    simple_paths = {
+        ("A", "C"): [(0.9, ("A", "B", "C")), (0.8, ("A", "D", "C"))]
+    }
+    app_requests = {
+        "ok": {"src": "A", "dst": "C", "min_fidelity": 0.85},
+        "strict": {"src": "A", "dst": "C", "min_fidelity": 0.95},
+    }
+    paths, e2e_fids = static_routing(app_requests, simple_paths)
+    assert paths["ok"] == [["A", "B", "C"]]
+    assert e2e_fids["ok"] == pytest.approx(0.9)
+    assert paths["strict"] == []
+    assert math.isnan(e2e_fids["strict"])
