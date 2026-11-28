@@ -46,6 +46,8 @@ class PGA:
         t_cut: float = 0.001,
         deadline: float | None = None,
         route_links: list[tuple[str, str]] | None = None,
+        access_only_contention: bool = False,
+        reserved: dict[tuple[str, str], float] | None = None,
     ) -> None:
         """Packet Generation Attempt (PGA) simulation. A PGA tries to
         generate EPR pairs over a specified route within a defined time window,
@@ -94,6 +96,9 @@ class PGA:
             is live during ``[s, s + t_mem - 1]``.
             deadline (float, optional): Deadline time for the PGA. Defaults to
             None, which means no deadline.
+            reserved (Dict[Tuple[str, str], float], optional): Dictionary
+            tracking when the reservations on undirected links end, which
+            the scheduler knows before the links are actually released.
         """
         self.name = name
         self.arrival = float(arrival)
@@ -101,6 +106,7 @@ class PGA:
         self.end = float(end)
         self.route = route
         self.resources = resources
+        self.reserved = reserved
         self.link_busy = link_busy
         self.epr_pairs = int(epr_pairs)
         self.slot_duration = float(slot_duration)
@@ -108,6 +114,7 @@ class PGA:
         self.log = log
         self.deadline = None if deadline is None else float(deadline)
         self.links = route_links
+        self.access_only_contention = bool(access_only_contention)
         self.n_swap = max(0, len(self.route) - 2)
         self.p_swap = float(p_swap)
         self.t_cut = max(0, round(t_cut / self.slot_duration))
@@ -154,11 +161,17 @@ class PGA:
         attempts_run: int,
     ) -> None:
         """Mark nodes and links busy through ``completion``."""
-        for link in self.links:
+        held = self.links
+        if self.access_only_contention and held:
+            held = (held[0], held[-1])
+        for link in held:
             self.resources[link] = max(
                 self.resources.get(link, 0.0), completion
             )
-
+            if self.reserved is not None:
+                self.reserved[link] = max(
+                    self.reserved.get(link, 0.0), self.end
+                )
         if attempts_run > 0 and self.links:
             busy = attempts_run * self.slot_duration
             for link in self.links:
@@ -179,9 +192,7 @@ class PGA:
 
             if deliveries.size:
                 oldest_alive = np.searchsorted(expiries, deliveries)
-                live_counts = (
-                    np.arange(1, deliveries.size + 1) - oldest_alive
-                )
+                live_counts = np.arange(1, deliveries.size + 1) - oldest_alive
                 hits = np.flatnonzero(live_counts >= self.epr_pairs)
                 if hits.size:
                     attempts_run = int(deliveries[hits[0]]) + 1
@@ -191,9 +202,7 @@ class PGA:
                     pairs_generated = int(live_counts.max())
 
             current_time = self.start + attempts_run * self.slot_duration
-            completion = (
-                min(self.end, current_time)
-            )
+            completion = min(self.end, current_time)
             self._update_resources_and_links(completion, attempts_run)
         else:
             completion = self.start
@@ -237,6 +246,7 @@ def simulate_dynamic(
     instance_arrival_rate: float = 10.0,
     rates: dict[tuple[str, str], float] | None = None,
     app_e2e_fidelities: dict[str, float] | None = None,
+    access_only_contention: bool = False,
 ):
     log = []
     rng_tiebreak = rng.spawn(1)[0]
@@ -253,6 +263,7 @@ def simulate_dynamic(
         for app, paths in pga_network_paths.items()
     }
     resources = {link: 0.0 for link in all_links}
+    reserved = dict(resources)
     link_busy = dict.fromkeys(all_links, 0.0)
     link_busy_record = dict.fromkeys(all_links, 0.0)
     link_waiting = {
@@ -428,6 +439,7 @@ def simulate_dynamic(
                     resources,
                     mode=dynamic_mode,
                     rng=rng_tiebreak,
+                    reserved=reserved,
                 )
                 routing_decision_runtime += time.perf_counter() - _t0
                 if routed is None:
@@ -445,23 +457,27 @@ def simulate_dynamic(
                                 app,
                                 i,
                                 rdy_t,
-                                "resume"
+                                "resume",
                             ),
                         )
                     else:
-                        log.append({
-                            "pga": pga_name,
-                            "arrival_time": arrival_time,
-                            "ready_time": rdy_t,
-                            "start_time": np.nan,
-                            "burst_time": 0.0,
-                            "completion_time": cur_t,
-                            "turnaround_time": max(0.0, cur_t - arrival_time),
-                            "waiting_time": max(0.0, cur_t - rdy_t),
-                            "pairs_generated": 0,
-                            "status": "drop",
-                            "deadline": deadline,
-                        })
+                        log.append(
+                            {
+                                "pga": pga_name,
+                                "arrival_time": arrival_time,
+                                "ready_time": rdy_t,
+                                "start_time": np.nan,
+                                "burst_time": 0.0,
+                                "completion_time": cur_t,
+                                "turnaround_time": max(
+                                    0.0, cur_t - arrival_time
+                                ),
+                                "waiting_time": max(0.0, cur_t - rdy_t),
+                                "pairs_generated": 0,
+                                "status": "drop",
+                                "deadline": deadline,
+                            }
+                        )
                     continue
                 (
                     selected_path,
@@ -474,12 +490,11 @@ def simulate_dynamic(
                 route_links = pga_route_links.get(app, [])
                 selected_path = pga_network_paths[app][0]
                 duration = durations.get(app, 0.0)
-                if rerouting_mode:
-                    routed_fid = (
-                        app_e2e_fidelities.get(app, np.nan)
-                        if app_e2e_fidelities is not None
-                        else np.nan
-                    )
+                routed_fid = (
+                    app_e2e_fidelities.get(app, np.nan)
+                    if app_e2e_fidelities is not None
+                    else np.nan
+                )
 
                 last_available = 0.0
                 for link in route_links:
@@ -490,7 +505,13 @@ def simulate_dynamic(
                 if (
                     last_available > cur_t + EPS
                     and rerouting_mode
-                    and last_available + duration > deadline + EPS
+                    and max(
+                        reserved.get(lk, 0.0)
+                        for lk in route_links
+                        if resources.get(lk, 0.0) > cur_t + EPS
+                    )
+                    + duration
+                    > deadline + EPS
                 ):
                     routing_decision_cpt += 1
                     _t0 = time.perf_counter()
@@ -501,6 +522,7 @@ def simulate_dynamic(
                         app,
                         resources,
                         rng=rng_tiebreak,
+                        reserved=reserved,
                     )
                     routing_decision_runtime += time.perf_counter() - _t0
                     if alt_path is not None:
@@ -512,17 +534,11 @@ def simulate_dynamic(
                             routed_fid,
                         ) = alt_path
 
-            _stamp = (
-                {
-                    "e2e_fidelity": routed_fid,
-                    "pga_duration": duration,
-                    "hops": len(selected_path) - 1,
-                }
-                if (full_dynamic and simple_paths is not None)
-                or rerouting_mode
-                or static_routing_mode
-                else {}
-            )
+            _stamp = {
+                "e2e_fidelity": routed_fid,
+                "pga_duration": duration,
+                "hops": len(selected_path) - 1,
+            }
             if full_dynamic and simple_paths is not None:
                 best = pga_best.get(app, float("nan"))
                 _stamp["routing_efficiency"] = (
@@ -535,9 +551,7 @@ def simulate_dynamic(
 
             if last_available > cur_t + EPS:
                 if last_available + duration <= deadline + EPS:
-                    defer_counts[pga_name] = (
-                        defer_counts.get(pga_name, 0) + 1
-                    )
+                    defer_counts[pga_name] = defer_counts.get(pga_name, 0) + 1
                     track_defer_wait(
                         last_available,
                         [
@@ -559,7 +573,30 @@ def simulate_dynamic(
                         ),
                     )
                 else:
-                    log.append({
+                    log.append(
+                        {
+                            "pga": pga_name,
+                            "arrival_time": arrival_time,
+                            "ready_time": rdy_t,
+                            "start_time": np.nan,
+                            "burst_time": 0.0,
+                            "completion_time": cur_t,
+                            "turnaround_time": max(0.0, cur_t - arrival_time),
+                            "waiting_time": max(0.0, cur_t - rdy_t),
+                            "pairs_generated": 0,
+                            "status": "drop",
+                            "deadline": deadline,
+                            **_stamp,
+                        }
+                    )
+                continue
+
+            start_time = cur_t
+            completion = start_time + duration
+
+            if deadline is not None and start_time + duration > deadline + EPS:
+                log.append(
+                    {
                         "pga": pga_name,
                         "arrival_time": arrival_time,
                         "ready_time": rdy_t,
@@ -572,27 +609,8 @@ def simulate_dynamic(
                         "status": "drop",
                         "deadline": deadline,
                         **_stamp,
-                    })
-                continue
-
-            start_time = cur_t
-            completion = start_time + duration
-
-            if deadline is not None and start_time + duration > deadline + EPS:
-                log.append({
-                    "pga": pga_name,
-                    "arrival_time": arrival_time,
-                    "ready_time": rdy_t,
-                    "start_time": np.nan,
-                    "burst_time": 0.0,
-                    "completion_time": cur_t,
-                    "turnaround_time": max(0.0, cur_t - arrival_time),
-                    "waiting_time": max(0.0, cur_t - rdy_t),
-                    "pairs_generated": 0,
-                    "status": "drop",
-                    "deadline": deadline,
-                    **_stamp,
-                })
+                    }
+                )
                 continue
 
             recording = warmup_time <= start_time < horizon_time
@@ -615,6 +633,8 @@ def simulate_dynamic(
                 t_cut=pga_parameters[app].get("t_cut", 0.001),
                 deadline=deadline,
                 route_links=route_links,
+                access_only_contention=access_only_contention,
+                reserved=reserved,
             )
             result = pga.run()
             result["ready_time"] = float(rdy_t)
@@ -635,7 +655,9 @@ def simulate_dynamic(
     df = pd.DataFrame(log)
     del log
     link_utilization = compute_link_utilization(
-        link_busy_record, warmup_time, horizon_time,
+        link_busy_record,
+        warmup_time,
+        horizon_time,
     )
 
     return (

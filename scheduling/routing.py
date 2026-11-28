@@ -56,10 +56,7 @@ def _compute_delta_and_links(
     t_cut: float = 0.001,
 ) -> tuple[float, list[tuple[str, str]]]:
     n_swaps = max(0, len(path) - 2)
-    links = [
-        (min(u, v), max(u, v))
-        for u, v in pairwise(path)
-    ]
+    links = [(min(u, v), max(u, v)) for u, v in pairwise(path)]
     link_p_gens = tuple(sorted(rates[lk] for lk in links))
     pga_duration = duration_pga(
         p_packet=p_packet,
@@ -94,7 +91,13 @@ def smallest_bottleneck(
         if e2e_fid < req["min_fidelity"]:
             continue
         delta, links = _compute_delta_and_links(
-            path, req, p_packet, memory, p_swap, rates, time_slot_duration,
+            path,
+            req,
+            p_packet,
+            memory,
+            p_swap,
+            rates,
+            time_slot_duration,
             t_cut=t_cut,
         )
         post_loads = [cap[lk] + delta for lk in links]
@@ -143,7 +146,13 @@ def least_capacity(
         if e2e_fid < req["min_fidelity"]:
             continue
         delta, links = _compute_delta_and_links(
-            path, req, p_packet, memory, p_swap, rates, time_slot_duration,
+            path,
+            req,
+            p_packet,
+            memory,
+            p_swap,
+            rates,
+            time_slot_duration,
             t_cut=t_cut,
         )
 
@@ -448,18 +457,22 @@ def rerouting(
     app: str,
     resources: dict[tuple[str, str], float] | None = None,
     rng: np.random.Generator | None = None,
+    reserved: dict[tuple[str, str], float] | None = None,
 ) -> tuple[list[str], list[tuple[str, str]], float, float, float] | None:
     res = resources
     best = None
     best_score = None
     tied = None
     deadline_eps = deadline + EPS
+    cur_t_eps = cur_t + EPS
 
     for e2e_fid, path, links, pga_duration in precomputed.get(app, []):
         avail = cur_t
         sum_wait = 0.0
         for lnk in links:
             v = res.get(lnk, 0.0)
+            if reserved is not None and v > cur_t_eps:
+                v = reserved[lnk]
             avail = max(avail, v)
             wait = v - cur_t
             if wait > 0.0:
@@ -480,7 +493,10 @@ def rerouting(
     if tied is not None and rng is not None:
         best = tied[int(rng.integers(len(tied)))]
 
-    return best
+    if best is None:
+        return None
+    release = max(cur_t, max(res.get(lnk, 0.0) for lnk in best[1]))
+    return best[0], best[1], release, best[3], best[4]
 
 
 def compute_path_durations(
@@ -508,10 +524,7 @@ def compute_path_durations(
             for item in all_simple_paths(simple_paths, src, dst)
         )
     for e2e_fid, path in items:
-        links = [
-            (min(u, v), max(u, v))
-            for u, v in pairwise(path)
-        ]
+        links = [(min(u, v), max(u, v)) for u, v in pairwise(path)]
         n_swap = max(0, len(path) - 2)
         link_p_gens = tuple(sorted(rates[lk] for lk in links))
         key = link_p_gens
@@ -548,12 +561,15 @@ def dynamic_routing(
     resources: dict[tuple[str, str], float] | None = None,
     mode: str = "wc",
     rng: np.random.Generator | None = None,
+    reserved: dict[tuple[str, str], float] | None = None,
 ) -> tuple[tuple | None, float | None, list[tuple[str, str]]]:
-    non_work_conserving = mode in ("nwc", "fastest")
+    non_work_conserving = mode in ("nwc", "fastest", "mct")
     fastest_only = mode == "fastest"
+    fastest_first = non_work_conserving and mode != "mct"
     res = resources
     next_avail = None
     next_avail_path_links = None
+    releases = []
     best = None
     best_score = None
     tied = None
@@ -573,24 +589,34 @@ def dynamic_routing(
             continue
         if fastest_only and pga_duration > fastest_dur + EPS:
             continue
+        if fastest_first and best is not None and pga_duration > best[3] + EPS:
+            continue
         avail = cur_t
+        actual_avail = cur_t
         sum_wait = 0.0
         for lnk in links:
             v = res[lnk]
+            actual_avail = max(actual_avail, v)
+            if non_work_conserving and v > cur_t_eps:
+                v = reserved[lnk]
             avail = max(avail, v)
             wait = v - cur_t
             if wait > 0.0:
                 sum_wait += wait
+        if (actual_avail > cur_t_eps
+                and actual_avail + pga_duration <= deadline_eps):
+            releases.append((actual_avail, pga_duration, links))
+            if next_avail is None or actual_avail < next_avail:
+                next_avail = actual_avail
+                next_avail_path_links = links
         finish = avail + pga_duration
         if finish > deadline_eps:
             continue
-        if avail > cur_t_eps:
-            if next_avail is None or avail < next_avail:
-                next_avail = avail
-                next_avail_path_links = links
-            if not non_work_conserving:
-                continue
-        path_score = finish + sum_wait
+        if avail > cur_t_eps and not non_work_conserving:
+            continue
+        path_score = finish if mode == "mct" else finish + sum_wait
+        if fastest_first and best is not None and pga_duration < best[3] - EPS:
+            best_score = None
         if best_score is None or path_score < best_score - EPS:
             best_score = path_score
             best = (path, links, avail, pga_duration, e2e_fid)
@@ -613,7 +639,12 @@ def dynamic_routing(
     if best[2] <= cur_t_eps:
         ret = (best[0], best[1], cur_t, best[3], best[4])
         return ret, (None if non_work_conserving else next_avail), []
-    return None, best[2], bottlenecks(res, best[1], best[2])
+
+    max_dur = best[3] + EPS if fastest_first else float("inf")
+    release, _, links = min(
+        (r for r in releases if r[1] <= max_dur), key=lambda r: r[0]
+    )
+    return None, release, bottlenecks(res, links, release)
 
 
 def static_routing(

@@ -350,6 +350,9 @@ def save_results(
             "instances": [int(app_specs[a]["instances"]) for a in app_names],
             "pairs_requested": [int(app_specs[a]["epr"]) for a in app_names],
             "hops": [path_length.get(a, np.nan) for a in app_names],
+            "fastest_hops": [
+                app_specs[a].get("fastest_hops", np.nan) for a in app_names
+            ],
             "pga_duration": [
                 float(durations[a]) if durations and a in durations else np.nan
                 for a in app_names
@@ -557,6 +560,14 @@ def save_results(
         )
         completed_total = int((final_status["status"] == "completed").sum())
         drop_total = int((final_status["status"] == "drop").sum())
+        hop_ratios = {}
+        for h, status in final_status.groupby("fastest_hops")["status"]:
+            hop_ratios[f"completed_ratio_h{int(h)}"] = float(
+                (status == "completed").mean()
+            )
+            hop_ratios[f"drop_ratio_h{int(h)}"] = float(
+                (status == "drop").mean()
+            )
         del final_status
         failed_total = tot_reqs - completed_total - drop_total
 
@@ -733,6 +744,7 @@ def save_results(
         )
         fairness = float("nan")
         completion_ratios = []
+        ratio_hops = []
         for task in expected_tasks:
             task_total = per_task.loc[task].sum()
             task_completed = per_task.loc[task].get("completed", 0)
@@ -740,6 +752,7 @@ def save_results(
                 completion_ratios.append(
                     float(task_completed) / float(task_total)
                 )
+                ratio_hops.append(sspecs[task].get("fastest_hops", np.nan))
         if len(completion_ratios) > 0:
             ratios = np.array(completion_ratios)
             n = len(ratios)
@@ -750,6 +763,16 @@ def save_results(
                 fairness = (sum_ratios**2) / (n * sum_ratios_sq)
             else:
                 fairness = 1.0
+
+            ratio_hops = np.array(ratio_hops, dtype=float)
+            for h in np.unique(ratio_hops[~np.isnan(ratio_hops)]):
+                r = ratios[ratio_hops == h]
+                r_sq = float(np.sum(r**2))
+                hop_ratios[f"fairness_h{int(h)}"] = (
+                    float(np.sum(r)) ** 2 / (len(r) * r_sq)
+                    if r_sq > 0
+                    else 1.0
+                )
 
         if verbose and scope_name == "all":
             print("\n=== Summary ===")
@@ -778,6 +801,8 @@ def save_results(
             print(f"Completion ratio : {completed_ratio:.4f}")
             print(f"Failed ratio     : {failed_ratio:.4f}")
             print(f"Drop ratio       : {drop_ratio:.4f}")
+            for key, value in hop_ratios.items():
+                print(f"{key:<17}: {value:.4f}")
             print(f"Avg defer per PGA: {avg_defer_per_pga:.4f}")
             print(f"Avg retry per PGA: {avg_retry_per_pga:.4f}")
             print(f"Avg burst time   : {avg_burst_time:.4f}")
@@ -867,6 +892,7 @@ def save_results(
                 if routing_decision_runtime is not None
                 else None
             ),
+            **hop_ratios,
         }
         summaries[scope_name] = summary_metrics
 
