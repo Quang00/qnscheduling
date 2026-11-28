@@ -11,9 +11,9 @@ scheduling strategies: static scheduling (deprecated) using Earliest Deadline
 First (EDF) that precomputes a schedule, and dynamic scheduling that makes
 decisions online based on application arrivals. Application releases are drawn
 from a Poisson process with rate ``--arrival-rate`` over the observation
-horizon. The simulation runs for a fixed time horizon; any pending releases
-past the horizon are dropped. Metrics collected over the window [warmup,
-horizon].
+horizon. The simulation runs for a fixed time horizon, then continues without
+recording until every PGA released before the horizon has started or been
+dropped. Metrics collected over the window [warmup, horizon].
 """
 
 import argparse
@@ -21,6 +21,7 @@ import json
 import os
 import re
 import time
+from functools import lru_cache
 
 import numpy as np
 
@@ -48,6 +49,39 @@ from utils.helper import (
 )
 
 
+@lru_cache(maxsize=1)
+def static_topology(
+    graph: str, fat_k: int, coherence: float, config: str
+) -> tuple:
+    if graph == "fat":
+        nodes, edges, fidelities, rates, qpus, diameter = fat_tree(
+            k=fat_k, coherence=coherence
+        )
+        nodes = qpus
+    elif graph == "clos":
+        nodes, edges, fidelities, rates, qpus, diameter = clos(
+            coherence=coherence
+        )
+        nodes = qpus
+    elif graph == "dragonfly":
+        nodes, edges, fidelities, rates, qpus, diameter = dragonfly(
+            coherence=coherence
+        )
+        nodes = qpus
+    else:
+        nodes, edges, _distances, fidelities, rates, diameter = gml_data(
+            config, coherence=coherence
+        )
+    bounds, simple_paths = fidelity_bounds_and_paths(
+        nodes, fidelities, diameter + 1
+    )
+
+    for pair, paths in simple_paths.items():
+        max_hops = min(len(p) - 1 for _, p in paths) + 1
+        simple_paths[pair] = [p for p in paths if len(p[1]) - 1 <= max_hops]
+    return nodes, edges, fidelities, rates, diameter, bounds, simple_paths
+
+
 def run_simulation(
     config: str,
     arrival_rate: float,
@@ -73,6 +107,8 @@ def run_simulation(
     dynamic_mode: str = "wc",
     windows: tuple[float, float] | None = None,
     end_nodes: list[str] | None = None,
+    fat_k: int = 4,
+    access_only_contention: bool = False,
 ):
     """Run the quantum network scheduling simulation.
 
@@ -103,6 +139,7 @@ def run_simulation(
         windows (tuple[float, float] | None): Post-warm-up observation
             window as (min_time, max_time). In dynamic mode, max_time is used
             as the simulation horizon.
+        fat_k (int): Number of pods k of the fat tree (graph 'fat').
     Returns:
         tuple[bool, dict]:
             A tuple containing:
@@ -129,28 +166,18 @@ def run_simulation(
         if not nodes or not edges:
             print("Failed to generate a connected Waxman graph.")
             return False, {}
-    elif graph == "fat":
-        nodes, edges, fidelities, rates, qpus, diameter = fat_tree(
-            coherence=coherence
+        bounds, simple_paths = fidelity_bounds_and_paths(
+            nodes, fidelities, diameter + 1
         )
-        nodes = qpus
-    elif graph == "clos":
-        nodes, edges, fidelities, rates, qpus, diameter = clos(
-            coherence=coherence
+        for pair, paths in simple_paths.items():
+            max_hops = min(len(p) - 1 for _, p in paths) + 1
+            simple_paths[pair] = [
+                p for p in paths if len(p[1]) - 1 <= max_hops
+            ]
+    else:
+        nodes, edges, fidelities, rates, diameter, bounds, simple_paths = (
+            static_topology(graph, fat_k, coherence, config)
         )
-        nodes = qpus
-    elif graph == "dragonfly":
-        nodes, edges, fidelities, rates, qpus, diameter = dragonfly(
-            coherence=coherence
-        )
-        nodes = qpus
-    elif graph == "gml":
-        nodes, edges, _distances, fidelities, rates, diameter = gml_data(
-            config, coherence=coherence
-        )
-    bounds, simple_paths = fidelity_bounds_and_paths(
-        nodes, fidelities, diameter + 2
-    )
     all_links = {tuple(sorted((u, v))) for u, v in edges}
 
     # Poisson arrival times for each application over the observation horizon
@@ -186,15 +213,17 @@ def run_simulation(
             "t_cut": t_cut,
         }
         feasible_durations = [
-            duration
-            for fid, _, _, duration in compute_path_durations(
+            (duration, len(links))
+            for fid, _, links, duration in compute_path_durations(
                 pga_params, rates, simple_paths=simple_paths,
                 src=spec["src"], dst=spec["dst"],
             )
             if fid >= min_fid
         ]
-        fastest = (
-            min(feasible_durations) if feasible_durations else float("nan")
+        fastest, spec["fastest_hops"] = (
+            min(feasible_durations)
+            if feasible_durations
+            else (float("nan"), float("nan"))
         )
         spec["deadline_budget"] = float(spec["deadline_budget"]) * fastest
 
@@ -231,7 +260,9 @@ def run_simulation(
 
     if static_routing_mode:
         _t0 = time.perf_counter()
-        paths, app_e2e_fidelities = static_routing(app_requests, simple_paths)
+        paths, app_e2e_fidelities = static_routing(
+            app_requests, simple_paths, rng=rng_routing
+        )
         static_routing_time = time.perf_counter() - _t0
     elif full_dynamic:
         paths = {
@@ -294,7 +325,6 @@ def run_simulation(
             two_path_cpt += 1
         if len(feasible_paths) >= 2:
             multi_path_apps.add(app)
-
         if not verbose:
             continue
         n_disjoint = count_edge_disjoint_paths(feasible_paths)
@@ -410,6 +440,7 @@ def run_simulation(
         instance_arrival_rate=instance_arrival_rate,
         rates=rates,
         app_e2e_fidelities=app_e2e_fidelities,
+        access_only_contention=access_only_contention,
     )
     feasible = True
     if not full_dynamic:
@@ -593,14 +624,23 @@ def main():
         "--routing-strategy",
         "-rs",
         type=str,
-        choices=["static", "hybrid", "rerouting", "dynamic", "nwc", "fastest"],
+        choices=[
+            "static",
+            "hybrid",
+            "rerouting",
+            "dynamic",
+            "nwc",
+            "fastest",
+            "mct",
+        ],
         default=None,
         help="Routing strategy: 'static' (fixed static paths), 'hybrid' ("
         "static no rerouting), 'rerouting' (static rerouting),"
         "'dynamic' (work-conserving dynamic routing), 'nwc' "
-        "(non-work-conserving dynamic routing), or 'fastest' "
-        "(non-work-conserving dynamic routing restricted to the fastest "
-        "feasible path(s))",
+        "(nwc dynamic routing), 'fastest' "
+        "(nwc dynamic routing restricted to the fastest "
+        "feasible path(s)), or 'mct' (nwc dynamic routing "
+        "on the earliest-completing feasible path)",
     )
     parser.add_argument(
         "--seed",
@@ -653,11 +693,12 @@ def main():
         routing=args.routing,
         graph=args.graph,
         provisioning=args.routing_strategy == "rerouting",
-        full_dynamic=args.routing_strategy in ("dynamic", "nwc", "fastest"),
+        full_dynamic=args.routing_strategy
+        in ("dynamic", "nwc", "fastest", "mct"),
         static_routing_mode=args.routing_strategy == "static",
         dynamic_mode=(
             args.routing_strategy
-            if args.routing_strategy in ("nwc", "fastest")
+            if args.routing_strategy in ("nwc", "fastest", "mct")
             else "wc"
         ),
     )
