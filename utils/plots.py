@@ -1,7 +1,8 @@
 import os
 import sys
+from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, Sequence
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -309,9 +310,8 @@ def render_plot(
     if group_column or overlay:
         ax.legend()
 
-    if spec.get("yscale"):
-        if summary_df["mean"].gt(0).any():
-            ax.set_yscale(spec["yscale"])
+    if spec.get("yscale") and summary_df["mean"].gt(0).any():
+        ax.set_yscale(spec["yscale"])
 
     ymin = spec.get("ymin")
     ymax = spec.get("ymax")
