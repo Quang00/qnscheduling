@@ -360,7 +360,7 @@ def test_find_feasible_path_highest(linear_abc):
     assert e2e_fids["app"] >= 0.6
 
 
-def test_rerouting_and_dynamic_routing_avoid_busy_link():
+def test_rerouting_and_dynamic_routing():
     short = (("A", "B", "C"), [("A", "B"), ("B", "C")])
     detour = (("A", "D", "C"), [("A", "D"), ("C", "D")])
     candidates = [(0.9, *short, 1.0), (0.8, *detour, 2.0)]
